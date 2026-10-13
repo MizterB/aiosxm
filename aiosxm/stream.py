@@ -27,6 +27,21 @@ _KEY_URI_RE = re.compile(r'(#EXT-X-KEY:[^\n]*?URI=")([^"]+)(")')
 # CDN paths embed their signed validity window as _<start>-<end>_.
 _SIGNED_WINDOW_RE = re.compile(r"_(\d{10})-(\d{10})_")
 
+# A bitrate label between path or underscore delimiters: _256k_ or enc/128k/.
+_BITRATE_RE = re.compile(r"(?<![^/_])(\d+k)(?=[/_])")
+
+
+def _bitrate_in(path: str) -> str | None:
+    """Return the bitrate label nearest the end of a path, if it has one."""
+    labels = _BITRATE_RE.findall(path.split("?", 1)[0])
+    return labels[-1] if labels else None
+
+
+def _by_rate(bitrates: list[str]) -> list[str]:
+    """Sort bitrate labels, highest first."""
+    return sorted(bitrates, key=lambda b: int(b[:-1]), reverse=True)
+
+
 _LOGGER = logging.getLogger(__name__)
 
 
@@ -309,25 +324,24 @@ class SxmStream:
         return self.master_playlist_url
 
     def _parse_master_playlist(self, playlist: str) -> dict[str, str | None]:
-        """Map each known bitrate to its variant playlist URL.
+        """Map each bitrate the master lists to its variant playlist URL.
 
-        Audio variants are named by bitrate (`..._256k_...`). Video variants are
-        named by resolution instead, so none of the bitrate keys match; those are
-        collected under :attr:`variants` and reached with `playlist_url(None)`.
+        Audio variants are named by bitrate (`..._256k_...` or `enc/256k/...`).
+        Video variants are named by resolution instead, so no bitrate matches;
+        those are collected under :attr:`variants` and reached with
+        `playlist_url(None)`.
         """
         variants: dict[str, str | None] = dict.fromkeys(BITRATES)
-        base = self.base_url
+        base = self.base_url + "/"
         self._variants = []
         for line in playlist.splitlines():
             line = line.strip()  # noqa: PLW2901
             if not line or line.startswith("#"):
                 continue
-            url = f"{base}/{line}"
+            url = urljoin(base, line)
             self._variants.append(url)
-            for bitrate in BITRATES:
-                if f"_{bitrate}_" in line:
-                    variants[bitrate] = url
-                    break
+            if bitrate := _bitrate_in(line):
+                variants[bitrate] = url
         return variants
 
     @property
@@ -364,8 +378,8 @@ class SxmStream:
 
     @property
     def available_bitrates(self) -> list[str]:
-        """The bitrates this stream actually offers."""
-        return [b for b, url in self._streams_by_bitrate.items() if url]
+        """The bitrates this stream actually offers, highest first."""
+        return _by_rate([b for b, url in self._streams_by_bitrate.items() if url])
 
     def playlist_url(self, bitrate: str = BITRATE_256) -> str:
         """Return the variant playlist URL for a bitrate.
@@ -382,7 +396,7 @@ class SxmStream:
         url = self._streams_by_bitrate.get(bitrate)
         if url:
             return url
-        for candidate in BITRATES:
+        for candidate in self.available_bitrates:
             if fallback := self._streams_by_bitrate.get(candidate):
                 _LOGGER.debug(
                     "Bitrate %s unavailable for %s; using %s instead",
@@ -451,27 +465,35 @@ class SxmStream:
         at the live edge, and Safari stalls rather than buffering that far in.
         Trimming to a normal live window fixes it and costs nothing elsewhere.
 
-        By default segment URIs are left relative, so they resolve back through
-        whatever proxy is serving the playlist. That is the portable choice:
-        browsers are blocked from fetching CDN segments directly, because the CDN
-        only sends `Access-Control-Allow-Origin: https://www.siriusxm.com`.
+        By default segment URIs are made relative to the stream's base directory
+        (`HLS_chan_256k_v3/chan_256k_..._v3.aac`, `enc/128k/.../5607_071.aac`), so
+        they resolve back through whatever proxy is serving the playlist and
+        `get_segment` can rebuild the CDN URL from them alone. That is the
+        portable choice: browsers are blocked from fetching CDN segments
+        directly, because the CDN only sends
+        `Access-Control-Allow-Origin: https://www.siriusxm.com`. A segment that
+        lives outside the base directory is pointed at the CDN regardless.
 
-        Set `absolute_segments` to point segment URIs straight at the CDN. Those
-        URLs carry a signed token and need no auth header, so audio goes
+        Set `absolute_segments` to point every segment URI straight at the CDN.
+        Those URLs carry a signed token and need no auth header, so audio goes
         client-to-CDN without passing through the proxy.
         """
         playlist = await self.get_playlist(bitrate)
         if window:
             playlist = trim_to_live_window(playlist, window)
-        variant_base = self.playlist_url(bitrate).rsplit("/", 1)[0] + "/"
+        variant_url = self.playlist_url(bitrate)
+        stream_base = self.base_url + "/"
 
         lines = []
         for line in playlist.splitlines():
             if line.startswith("#EXT-X-KEY"):
                 lines.append(_KEY_URI_RE.sub(rf"\g<1>{key_url}\g<3>", line))
             elif line and not line.startswith("#"):
-                segment = line.strip()
-                lines.append(urljoin(variant_base, segment) if absolute_segments else segment.rsplit("/", 1)[-1])
+                segment = urljoin(variant_url, line.strip())
+                if absolute_segments or not segment.startswith(stream_base):
+                    lines.append(segment)
+                else:
+                    lines.append(segment.removeprefix(stream_base))
             else:
                 lines.append(line)
         return "\n".join(lines) + "\n"
@@ -509,10 +531,17 @@ class SxmStream:
         return base64.b64decode(resp["key"])
 
     async def get_track_segment(self, track: Track, segment_file: str, bitrate: str = BITRATE_256) -> bytes:
-        """Get one segment of a queued track."""
+        """Get one segment of a queued track.
+
+        Raises `ValueError` for a path that resolves outside the track's variant directory.
+        """
         variant_url = await self._track_variant_url(track, bitrate)
         base = variant_url.rsplit("/", 1)[0] + "/"
-        return await self._client.request(method="GET", url=urljoin(base, segment_file))
+        url = urljoin(base, segment_file)
+        if not url.startswith(base):
+            message = f"Segment {segment_file!r} resolves outside the track"
+            raise ValueError(message)
+        return await self._client.request(method="GET", url=url)
 
     async def _track_variant_url(self, track: Track, bitrate: str = BITRATE_256) -> str:
         """Resolve a queued track's master playlist to a bitrate variant."""
@@ -532,11 +561,9 @@ class SxmStream:
             line = raw_line.strip()
             if not line or line.startswith("#"):
                 continue
-            for known in BITRATES:
-                if f"_{known}_" in line:
-                    variants[known] = f"{base}/{line}"
-                    break
-        chosen = variants.get(bitrate) or next((variants[b] for b in BITRATES if variants.get(b)), None)
+            if label := _bitrate_in(line):
+                variants[label] = urljoin(f"{base}/", line)
+        chosen = variants.get(bitrate) or next((variants[b] for b in _by_rate(list(variants))), None)
         if not chosen:
             message = f"No playlist available for track {track.id}"
             raise ValueError(message)
@@ -544,24 +571,38 @@ class SxmStream:
         return chosen
 
     def bitrate_for_segment(self, segment_file: str, default: str = BITRATE_256) -> str:
-        """Work out which bitrate a segment belongs to from its filename.
+        """Work out which bitrate a segment belongs to from its name or path.
 
-        Segments are named like `siriushits1_64k_1_..._v3.aac`, and each bitrate
-        lives in its own directory. Players resolve segment URIs relative to the
-        playlist and drop any query string, so the filename is the only clue we
-        get about which variant was requested.
+        Segments are named like `siriushits1_64k_1_..._v3.aac` or sit under
+        `enc/64k/`, and each bitrate lives in its own directory. Players resolve
+        segment URIs relative to the playlist and drop any query string, so the
+        segment itself is the only clue we get about which variant was requested.
         """
-        for bitrate in BITRATES:
-            if f"_{bitrate}_" in segment_file:
-                return bitrate
-        return default
+        return _bitrate_in(segment_file) or default
 
     async def get_segment(self, segment_file: str, bitrate: str | None = None) -> bytes:
-        """Get a playlist file segment."""
+        """Get a playlist file segment.
+
+        A path, as `get_proxied_playlist` writes it, is resolved against the
+        stream's base directory and may carry a query string. A bare file name is
+        resolved against the variant directory for `bitrate`, or for the bitrate
+        its name implies.
+
+        Raises `ValueError` for a path that resolves outside that directory.
+        """
         await self._ensure_fresh()
-        resolved = bitrate or self.bitrate_for_segment(segment_file)
-        variant_base = self.playlist_url(resolved).rsplit("/", 1)[0] + "/"
-        return await self._client.request(method="GET", url=urljoin(variant_base, segment_file))
+        if "/" in segment_file.split("?", 1)[0]:
+            base = self.base_url + "/"
+        else:
+            resolved = bitrate or self.bitrate_for_segment(segment_file)
+            base = self.playlist_url(resolved).rsplit("/", 1)[0] + "/"
+        url = urljoin(base, segment_file)
+        # The request carries the account's bearer token, so a path like
+        # //host/x.aac must not be allowed to choose where it goes.
+        if not url.startswith(base):
+            message = f"Segment {segment_file!r} resolves outside the stream"
+            raise ValueError(message)
+        return await self._client.request(method="GET", url=url)
 
     async def get_key(self, bitrate: str = BITRATE_256) -> bytes:
         """Get the raw AES-128 decryption key for this stream.

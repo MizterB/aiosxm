@@ -38,6 +38,38 @@ TUNE = {
 MASTER_URL = TUNE["streams"][0]["urls"][0]["url"]
 BASE = "https://cdn.example.com/v1/token/chan"
 
+# The tpac layout is reconstructed from the segment URLs a failing channel
+# logged, not captured. Only enc/<bitrate>/ and the MMSS_mmm names are known;
+# the subdirectory and the query string stand in for whatever the bare file
+# name was missing.
+TPAC_TUNE = {
+    "streams": [
+        {
+            "id": "stream-2",
+            "urls": [{"url": "https://cdn.example.com/v1/token/tpac_iad_iad/chan/1234/master.m3u8"}],
+        }
+    ]
+}
+TPAC_MASTER_URL = TPAC_TUNE["streams"][0]["urls"][0]["url"]
+TPAC_BASE = "https://cdn.example.com/v1/token/tpac_iad_iad/chan/1234"
+
+TPAC_MASTER = """#EXTM3U
+#EXT-X-STREAM-INF:BANDWIDTH=281600
+enc/256k/playlist.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=140800
+enc/128k/playlist.m3u8
+"""
+
+TPAC_MEDIA = """#EXTM3U
+#EXT-X-VERSION:3
+#EXT-X-MEDIA-SEQUENCE:500
+#EXT-X-KEY:METHOD=AES-128,URI="https://api.example.com/playback/key/v1/abc"
+#EXTINF:9.75,
+13/5607_071.aac
+#EXTINF:9.75,
+13/5616_823.aac?seg=2
+"""
+
 
 @pytest.fixture
 async def stream() -> AsyncGenerator[SxmStream]:
@@ -105,6 +137,41 @@ class TestSegmentBitrate:
             data = await stream.get_segment("chan_64k_1_000_00100_v3.aac")
         assert data == b"64k-audio"
 
+    async def test_bitrate_inferred_from_a_path(self, stream: SxmStream) -> None:
+        assert stream.bitrate_for_segment("HLS_chan_64k_v3/chan_64k_1_000_00100_v3.aac") == "64k"
+        assert stream.bitrate_for_segment("enc/128k/13/5607_071.aac") == "128k"
+
+    async def test_a_path_is_fetched_from_the_stream_base(self, stream: SxmStream) -> None:
+        with aioresponses() as mocked:
+            mocked.get(
+                f"{BASE}/HLS_chan_64k_v3/chan_64k_1_000_00100_v3.aac",
+                body=b"64k-audio",
+                content_type="audio/aac",
+            )
+            data = await stream.get_segment("HLS_chan_64k_v3/chan_64k_1_000_00100_v3.aac")
+        assert data == b"64k-audio"
+
+    @pytest.mark.parametrize(
+        "segment",
+        ["//elsewhere.example/x.aac", "https://elsewhere.example/x.aac", "../../../other/x.aac"],
+    )
+    async def test_a_path_cannot_leave_the_stream(self, stream: SxmStream, segment: str) -> None:
+        # The request carries the bearer token, so it must stay on the stream's own path.
+        with pytest.raises(ValueError, match="outside"):
+            await stream.get_segment(segment)
+
+    async def test_captured_master_offers_128k(self, master_playlist: str) -> None:
+        client = SxmClient("u", "p")
+        with aioresponses() as mocked:
+            mock_auth(mocked)
+            await client.connect()
+            mocked.post(f"{API_BASE}/playback/play/v1/tuneSource", payload=TUNE)
+            mocked.get(MASTER_URL, body=master_playlist, content_type="application/x-mpegurl")
+            captured = await client.get_stream("channel-linear", "captured")
+        assert captured.available_bitrates == [BITRATE_256, "128k", "64k", BITRATE_32]
+        assert captured.playlist_url("128k").endswith("/HLS_siriushits1_128k_v3/siriushits1_128k_full_v3.m3u8")
+        await client.disconnect()
+
 
 class TestProxiedPlaylist:
     """Playlist rewriting for proxy consumption."""
@@ -129,7 +196,10 @@ class TestProxiedPlaylist:
             )
             playlist = await stream.get_proxied_playlist("/my/key")
         segments = [ln for ln in playlist.splitlines() if ln and not ln.startswith("#")]
-        assert segments == ["chan_256k_1_000_00100_v3.aac", "chan_256k_1_000_00101_v3.aac"]
+        assert segments == [
+            "HLS_chan_256k_v3/chan_256k_1_000_00100_v3.aac",
+            "HLS_chan_256k_v3/chan_256k_1_000_00101_v3.aac",
+        ]
 
     async def test_absolute_segments_point_at_the_cdn(self, stream: SxmStream) -> None:
         with aioresponses() as mocked:
@@ -152,6 +222,63 @@ class TestProxiedPlaylist:
             playlist = await stream.get_proxied_playlist("/my/key")
         assert "#EXT-X-MEDIA-SEQUENCE:100" in playlist
         assert playlist.count("#EXTINF:10.0,") == 2
+
+
+@pytest.fixture
+async def tpac_stream() -> AsyncGenerator[SxmStream]:
+    """An initialized stream in the enc/<bitrate>/ layout."""
+    client = SxmClient("u", "p")
+    with aioresponses() as mocked:
+        mock_auth(mocked)
+        await client.connect()
+        mocked.post(f"{API_BASE}/playback/play/v1/tuneSource", payload=TPAC_TUNE)
+        mocked.get(TPAC_MASTER_URL, body=TPAC_MASTER, content_type="application/x-mpegurl")
+        result = await client.get_stream("channel-linear", "tpac")
+    yield result
+    await client.disconnect()
+
+
+class TestTpacLayout:
+    """Segments that live below their variant directory, named by bitrate as enc/<bitrate>/."""
+
+    async def _proxied(self, stream: SxmStream, media: str = TPAC_MEDIA, **kwargs: object) -> list[str]:
+        with aioresponses() as mocked:
+            mocked.get(stream.playlist_url("128k"), body=media, content_type="application/x-mpegurl")
+            playlist = await stream.get_proxied_playlist("/my/key", "128k", **kwargs)
+        return [ln for ln in playlist.splitlines() if ln and not ln.startswith("#")]
+
+    async def test_bitrates_are_found(self, tpac_stream: SxmStream) -> None:
+        assert tpac_stream.available_bitrates == [BITRATE_256, "128k"]
+
+    async def test_requested_bitrate_is_honoured(self, tpac_stream: SxmStream) -> None:
+        assert tpac_stream.playlist_url("128k") == f"{TPAC_BASE}/enc/128k/playlist.m3u8"
+        assert tpac_stream.playlist_url(BITRATE_256) == f"{TPAC_BASE}/enc/256k/playlist.m3u8"
+
+    async def test_proxied_segments_keep_their_full_path(self, tpac_stream: SxmStream) -> None:
+        assert await self._proxied(tpac_stream) == [
+            "enc/128k/13/5607_071.aac",
+            "enc/128k/13/5616_823.aac?seg=2",
+        ]
+
+    async def test_absolute_segments_keep_their_full_path(self, tpac_stream: SxmStream) -> None:
+        assert await self._proxied(tpac_stream, absolute_segments=True) == [
+            f"{TPAC_BASE}/enc/128k/13/5607_071.aac",
+            f"{TPAC_BASE}/enc/128k/13/5616_823.aac?seg=2",
+        ]
+
+    async def test_proxied_segment_is_fetched_from_where_the_playlist_put_it(self, tpac_stream: SxmStream) -> None:
+        with aioresponses() as mocked:
+            mocked.get(f"{TPAC_BASE}/enc/128k/13/5607_071.aac", body=b"one", content_type="audio/aac")
+            mocked.get(f"{TPAC_BASE}/enc/128k/13/5616_823.aac?seg=2", body=b"two", content_type="audio/aac")
+            first = await tpac_stream.get_segment("enc/128k/13/5607_071.aac")
+            second = await tpac_stream.get_segment("enc/128k/13/5616_823.aac?seg=2")
+        assert (first, second) == (b"one", b"two")
+
+    async def test_segment_outside_the_stream_goes_straight_to_the_cdn(self, tpac_stream: SxmStream) -> None:
+        media = TPAC_MEDIA.replace("13/5607_071.aac", "../../../../shared/5607_071.aac")
+        segments = await self._proxied(tpac_stream, media)
+        assert segments[0] == "https://cdn.example.com/v1/token/tpac_iad_iad/shared/5607_071.aac"
+        assert segments[1] == "enc/128k/13/5616_823.aac?seg=2"
 
 
 class TestKey:
@@ -304,6 +431,17 @@ class TestArtistStations:
             # No master playlist fetch should happen; aioresponses would error.
             stream = await client.get_stream("artist-station", "station-1")
         return client, stream
+
+    async def test_track_segment_cannot_leave_the_track(self) -> None:
+        client, stream = await self._station()
+        track = stream.tracks[0]
+        with aioresponses() as mocked:
+            mocked.get(track.url, body="#EXTM3U\nHLS_t_256k_v3/t_256k.m3u8\n", content_type="application/x-mpegurl")
+            mocked.get(re.compile(r".*/HLS_t_256k_v3/seg\.aac$"), body=b"audio", content_type="audio/aac")
+            assert await stream.get_track_segment(track, "seg.aac") == b"audio"
+            with pytest.raises(ValueError, match="outside"):
+                await stream.get_track_segment(track, "//elsewhere.example/x.aac")
+        await client.close()
 
     async def test_detected_as_a_track_queue(self) -> None:
         client, stream = await self._station()

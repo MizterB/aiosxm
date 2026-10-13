@@ -5,6 +5,7 @@ import re
 import time
 from pathlib import Path
 from typing import ClassVar
+from urllib.parse import urljoin
 
 import pytest
 from aiohttp import web
@@ -14,7 +15,18 @@ from aiosxm import SxmClient
 from aiosxm.const import API_BASE, CHANNEL_CACHE_TTL, LOOKAROUND_URL
 from aiosxm.proxy import _cache_is_stale, load_dotenv, make_routes, router
 from tests.conftest import mock_auth
-from tests.test_stream import MASTER, MASTER_URL, MEDIA, TUNE
+from tests.test_stream import (
+    BASE,
+    MASTER,
+    MASTER_URL,
+    MEDIA,
+    TPAC_BASE,
+    TPAC_MASTER,
+    TPAC_MASTER_URL,
+    TPAC_MEDIA,
+    TPAC_TUNE,
+    TUNE,
+)
 
 # aioresponses patches all aiohttp traffic; let the test client reach its own server.
 PASSTHROUGH = ["http://127.0.0.1", "http://localhost"]
@@ -319,6 +331,55 @@ class TestSegmentRoute:
         assert resp.status == 200
         assert resp.content_type == "audio/aac"
         assert body == b"audio-bytes"
+
+    @pytest.mark.parametrize(
+        "layout",
+        [
+            (TUNE, MASTER_URL, MASTER, f"{BASE}/HLS_chan_256k_v3/chan_256k_full_v3.m3u8", MEDIA),
+            (TPAC_TUNE, TPAC_MASTER_URL, TPAC_MASTER, f"{TPAC_BASE}/enc/256k/playlist.m3u8", TPAC_MEDIA),
+        ],
+        ids=["hls-v3", "tpac"],
+    )
+    async def test_every_proxied_segment_resolves_to_its_cdn_url(self, proxy_client, layout) -> None:
+        # What a player does: resolve each line against the playlist's own URL.
+        tune, master_url, master, variant, media = layout
+        http, _ = proxy_client
+        playlist_path = "/stream/channel-linear/abc/playlist.m3u8"
+        variant_dir = variant.rsplit("/", 1)[0]
+        expected = [urljoin(f"{variant_dir}/", ln) for ln in media.splitlines() if ln and not ln.startswith("#")]
+        with aioresponses(passthrough=PASSTHROUGH) as mocked:
+            mocked.post(f"{API_BASE}/playback/play/v1/tuneSource", payload=tune)
+            mocked.get(master_url, body=master, content_type="application/x-mpegurl")
+            mocked.get(variant, body=media, content_type="application/x-mpegurl")
+            for url in expected:
+                mocked.get(url, body=url.encode(), content_type="audio/aac")
+            playlist = await (await http.get(playlist_path)).text()
+            served = []
+            for line in playlist.splitlines():
+                if line and not line.startswith("#"):
+                    resp = await http.get(urljoin(playlist_path, line))
+                    assert resp.status == 200, line
+                    served.append((await resp.read()).decode())
+        assert served == expected
+
+    async def test_bitrate_query_is_not_forwarded_to_the_cdn(self, proxy_client) -> None:
+        http, _ = proxy_client
+        with aioresponses(passthrough=PASSTHROUGH) as mocked:
+            mocked.post(f"{API_BASE}/playback/play/v1/tuneSource", payload=TPAC_TUNE)
+            mocked.get(TPAC_MASTER_URL, body=TPAC_MASTER, content_type="application/x-mpegurl")
+            mocked.get(f"{TPAC_BASE}/enc/128k/13/5616_823.aac?seg=2", body=b"two", content_type="audio/aac")
+            resp = await http.get("/stream/channel-linear/abc/enc/128k/13/5616_823.aac?bitrate=64k&seg=2")
+            assert resp.status == 200
+            assert await resp.read() == b"two"
+
+    async def test_segment_path_cannot_name_another_host(self, proxy_client) -> None:
+        http, _ = proxy_client
+        with aioresponses(passthrough=PASSTHROUGH) as mocked:
+            mocked.post(f"{API_BASE}/playback/play/v1/tuneSource", payload=TUNE)
+            mocked.get(MASTER_URL, body=MASTER, content_type="application/x-mpegurl")
+            resp = await http.get("/stream/channel-linear/abc///elsewhere.example/x.aac")
+            assert resp.status == 400
+            assert "outside the stream" in await resp.text()
 
     async def test_key_is_served_as_bytes(self, proxy_client) -> None:
         http, _ = proxy_client

@@ -114,7 +114,7 @@ Embedded webviews are not supported — use a standalone browser.
 | `GET /podcasts/{show_id}/episodes` | Episodes of a podcast, with durations |
 | `GET /now-playing` | Live track metadata for every channel |
 | `GET /now-playing/{channel_id}` | Live track metadata for one channel |
-| `GET /stream/{type}/{id}/playlist.m3u8` | HLS playlist (add `?bitrate=96k` to pick a bitrate) |
+| `GET /stream/{type}/{id}/playlist.m3u8` | HLS playlist (add `?bitrate=128k` to pick a bitrate) |
 | `GET /stream/{type}/{id}/key` | AES-128 decryption key |
 
 ```

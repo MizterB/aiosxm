@@ -658,7 +658,10 @@ async def get_track_segment(request: web.Request) -> web.Response:
     track = await _find_track(stream, track_id)
     if track is None or not track.url:
         raise web.HTTPNotFound(text=f"Track {track_id} is not in this queue")
-    segment = await stream.get_track_segment(track, request.match_info["segment_file"])
+    try:
+        segment = await stream.get_track_segment(track, request.match_info["segment_file"])
+    except ValueError as err:
+        raise web.HTTPBadRequest(text=str(err)) from err
     return _ranged_response(request, segment, "audio/aac")
 
 
@@ -852,14 +855,20 @@ async def get_key(request: web.Request) -> web.Response:
 async def get_segment(request: web.Request) -> web.Response:
     """Get a playlist segment.
 
-    The bitrate is taken from the segment filename rather than the query string,
+    The bitrate is taken from the segment path rather than the query string,
     because players resolve segment URIs relative to the playlist and drop any
-    query we put there.
+    query we put there. Any other query belongs to the CDN's segment URI and is
+    passed on as it arrived.
     """
     stream = await _get_stream(request)
     segment_file = request.match_info["segment_file"]
     bitrate = request.query.get("bitrate") or stream.bitrate_for_segment(segment_file)
-    segment = await stream.get_segment(segment_file, bitrate)
+    # Raw, not re-encoded: a signed query must reach the CDN byte for byte.
+    query = "&".join(p for p in request.rel_url.raw_query_string.split("&") if p and not p.startswith("bitrate="))
+    try:
+        segment = await stream.get_segment(f"{segment_file}?{query}" if query else segment_file, bitrate)
+    except ValueError as err:
+        raise web.HTTPBadRequest(text=str(err)) from err
     return _ranged_response(request, segment, "audio/aac")
 
 
