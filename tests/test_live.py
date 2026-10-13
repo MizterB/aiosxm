@@ -138,8 +138,10 @@ class TestLivePlayback:
         if channel is None:
             pytest.skip("no entitled xtra channel")
         stream = await live_client.get_stream(channel.type, channel.id)
-        assert stream.available_bitrates
-        assert len(await stream.get_key()) == 16
+        assert stream.is_track_queue
+        tracks = stream.tracks
+        assert tracks, "xtra channel returned no tracks"
+        assert len(await stream.get_track_key(tracks[0])) == 16
 
     async def test_podcast_episode_is_progressive(self, live_client: SxmClient) -> None:
         results = await live_client.search("news")
