@@ -1,9 +1,12 @@
 """Support for streaming audio from SiriusXM."""
 
+import asyncio
 import base64
+import json
 import logging
 import re
 import time
+from collections import OrderedDict
 from collections.abc import AsyncIterator
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urljoin
@@ -20,6 +23,9 @@ LINEAR_KEY_ID = "00000000-0000-0000-0000-000000000000"
 
 # Entity types that hand back a queue of discrete tracks rather than one
 # continuous stream. Each entry in `streams` is a separate song.
+TRACK_CACHE_SIZE = 256
+TRACK_CACHE_TTL = 3600
+
 TRACK_QUEUE_TYPES = frozenset({"artist-station", "channel-xtra"})
 
 _KEY_URI_RE = re.compile(r'(#EXT-X-KEY:[^\n]*?URI=")([^"]+)(")')
@@ -103,6 +109,8 @@ class SxmStream:
         self.entity_type: str = entity_type
         self.entity_id: str = entity_id
         self.initialized: bool = False
+        self._queue_lock = asyncio.Lock()
+        self._track_cache: OrderedDict[str, tuple[float, Track]] = OrderedDict()
         self._tune_source: dict | None = None
         self._streams_by_bitrate: dict[str, str | None] = {}
         self._variants: list[str] = []
@@ -132,6 +140,8 @@ class SxmStream:
             "manifestVariant": "FULL",
             "mtcVersion": "V2",
         }
+        if self.entity_type == "channel-xtra" and not sequence_token:
+            payload["trackResumeSupported"] = True
         if sequence_token:
             payload["sequenceToken"] = sequence_token
         self._tune_source = await self._client.request(
@@ -139,30 +149,62 @@ class SxmStream:
             url=f"{API_BASE}/playback/play/v1/tuneSource",
             json=payload,
         )
+        if self.is_track_queue:
+            self._remember_tracks()
         return self._tune_source
+
+    async def _peek(self, token: str) -> list[Track]:
+        """Advance an Xtra queue without spending a skip."""
+        try:
+            decoded = json.loads(base64.b64decode(token + "=" * (-len(token) % 4), validate=True))
+            context = decoded["xtra"]["sourceContextId"]
+        except (ValueError, TypeError, KeyError):
+            _LOGGER.warning("Invalid Xtra sequence token")
+            return []
+        if not isinstance(context, str) or not context:
+            return []
+        source = await self._client.request(
+            method="POST",
+            url=f"{API_BASE}/playback/play/v1/peek",
+            json={
+                "id": self.entity_id,
+                "type": self.entity_type,
+                "hlsVersion": "V3",
+                "mtcVersion": "V2",
+                "sequenceToken": token,
+                "sourceContextId": context,
+            },
+        )
+        if not isinstance(source, dict) or not isinstance(source.get("streams"), list):
+            return []
+        if source.get("sequenceToken") == token:
+            return []
+        previous = {track.id for track in self.tracks}
+        self._tune_source = {**self._source, **source, "sequenceToken": source.get("sequenceToken")}
+        self._remember_tracks()
+        tracks = []
+        for track in self.tracks:
+            if track.id and track.id not in previous:
+                tracks.append(track)
+                previous.add(track.id)
+        return tracks
 
     async def next_tracks(self) -> list[Track]:
         """Fetch the next batch of tracks, continuing the queue.
 
-        Artist stations and Xtra channels hand back three tracks at a time along
-        with a `sequenceToken` that acts as a cursor. Feeding it back returns the
-        next three, so a consumer can keep pulling indefinitely — the queue does
-        not appear to terminate.
-
-        Note the cursor tracks the *source*, not the position in the batch: the
-        first entry of the new batch is usually the track that was already
-        playing, so callers should de-duplicate by track id (`iter_tracks` does).
-
-        Returns an empty list for anything that isn't a track queue, or when the
-        API stops issuing a cursor.
+        Xtra channels use peek, which may return only one track. Artist
+        stations continue using tuneSource. Neither consumes a user skip.
         """
         if not self.is_track_queue:
             return []
-        token = self._source.get("sequenceToken")
-        if not token:
-            return []
-        await self._tune(token)
-        return self.tracks
+        async with self._queue_lock:
+            token = self._source.get("sequenceToken")
+            if not isinstance(token, str) or not token:
+                return []
+            if self.entity_type == "channel-xtra":
+                return await self._peek(token)
+            await self._tune(token)
+            return self.tracks
 
     async def iter_tracks(self, limit: int | None = None) -> AsyncIterator[Track]:
         """Yield tracks continuously, refilling the queue as it drains.
@@ -252,6 +294,31 @@ class SxmStream:
                 ),
             )
         return tracks
+
+    def _remember_tracks(self) -> None:
+        """Retain recently issued track metadata independently of the cursor."""
+        now = time.monotonic()
+        for track in self.tracks:
+            if track.id:
+                self._track_cache[track.id] = (now, track)
+                self._track_cache.move_to_end(track.id)
+        while len(self._track_cache) > TRACK_CACHE_SIZE:
+            self._track_cache.popitem(last=False)
+
+    def find_track(self, track_id: str) -> Track | None:
+        """Look up an issued track without advancing the queue."""
+        entry = self._track_cache.get(track_id)
+        if entry is None:
+            return None
+        created, track = entry
+        if time.monotonic() - created >= TRACK_CACHE_TTL:
+            del self._track_cache[track_id]
+            return None
+        if track.url and (match := _SIGNED_WINDOW_RE.search(track.url)):
+            if time.time() >= float(match.group(2)):
+                del self._track_cache[track_id]
+                return None
+        return track
 
     @property
     def skip_limits(self) -> SkipLimits:
