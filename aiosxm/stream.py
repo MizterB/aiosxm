@@ -6,6 +6,7 @@ import json
 import logging
 import re
 import time
+from collections import OrderedDict
 from collections.abc import AsyncIterator
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urljoin
@@ -22,6 +23,9 @@ LINEAR_KEY_ID = "00000000-0000-0000-0000-000000000000"
 
 # Entity types that hand back a queue of discrete tracks rather than one
 # continuous stream. Each entry in `streams` is a separate song.
+TRACK_CACHE_SIZE = 256
+TRACK_CACHE_TTL = 3600
+
 TRACK_QUEUE_TYPES = frozenset({"artist-station", "channel-xtra"})
 
 _KEY_URI_RE = re.compile(r'(#EXT-X-KEY:[^\n]*?URI=")([^"]+)(")')
@@ -106,6 +110,7 @@ class SxmStream:
         self.entity_id: str = entity_id
         self.initialized: bool = False
         self._queue_lock = asyncio.Lock()
+        self._track_cache: OrderedDict[str, tuple[float, Track]] = OrderedDict()
         self._tune_source: dict | None = None
         self._streams_by_bitrate: dict[str, str | None] = {}
         self._variants: list[str] = []
@@ -144,6 +149,8 @@ class SxmStream:
             url=f"{API_BASE}/playback/play/v1/tuneSource",
             json=payload,
         )
+        if self.is_track_queue:
+            self._remember_tracks()
         return self._tune_source
 
     async def _peek(self, token: str) -> list[Track]:
@@ -174,6 +181,7 @@ class SxmStream:
             return []
         previous = {track.id for track in self.tracks}
         self._tune_source = {**self._source, **source, "sequenceToken": source.get("sequenceToken")}
+        self._remember_tracks()
         tracks = []
         for track in self.tracks:
             if track.id and track.id not in previous:
@@ -286,6 +294,31 @@ class SxmStream:
                 ),
             )
         return tracks
+
+    def _remember_tracks(self) -> None:
+        """Retain recently issued track metadata independently of the cursor."""
+        now = time.monotonic()
+        for track in self.tracks:
+            if track.id:
+                self._track_cache[track.id] = (now, track)
+                self._track_cache.move_to_end(track.id)
+        while len(self._track_cache) > TRACK_CACHE_SIZE:
+            self._track_cache.popitem(last=False)
+
+    def find_track(self, track_id: str) -> Track | None:
+        """Look up an issued track without advancing the queue."""
+        entry = self._track_cache.get(track_id)
+        if entry is None:
+            return None
+        created, track = entry
+        if time.monotonic() - created >= TRACK_CACHE_TTL:
+            del self._track_cache[track_id]
+            return None
+        if track.url and (match := _SIGNED_WINDOW_RE.search(track.url)):
+            if time.time() >= float(match.group(2)):
+                del self._track_cache[track_id]
+                return None
+        return track
 
     @property
     def skip_limits(self) -> SkipLimits:
