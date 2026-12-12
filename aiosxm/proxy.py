@@ -598,11 +598,12 @@ def _serialize_track(track: Track) -> dict:
 
 
 async def _find_track(stream, track_id: str):  # noqa: ANN001, ANN202
-    """Locate a queued track by id, walking the queue if it isn't in the first batch.
-
-    Each request re-tunes, and a tune returns only the next few tracks, so a
-    track a client queued earlier will usually not be in the opening batch.
-    """
+    """Locate an issued track without changing the Xtra queue cursor."""
+    if stream.entity_type == "channel-xtra":
+        return stream.find_track(track_id)
+    cached = stream.find_track(track_id)
+    if cached is not None:
+        return cached
     async for track in stream.iter_tracks(limit=MAX_QUEUE_TRACKS):
         if track.id == track_id:
             return track
