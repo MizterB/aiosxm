@@ -4,6 +4,7 @@ import base64
 import json
 from unittest.mock import AsyncMock
 
+from aiosxm.proxy import _find_track
 from aiosxm.stream import SxmStream
 
 
@@ -53,3 +54,20 @@ async def test_artist_continuation_unchanged():
     assert "trackResumeSupported" not in client.request.call_args.kwargs["json"]
     assert [track.id for track in await stream.next_tracks()] == ["two"]
     assert client.request.call_args.kwargs["url"].endswith("/tuneSource")
+
+
+async def test_proxy_retains_issued_xtra_tracks():
+    client = AsyncMock()
+    client.request.side_effect = [
+        {"sequenceToken": _token("first"), "streams": [{"id": "one"}]},
+        {"sequenceToken": _token("second"), "streams": [{"id": "two"}]},
+    ]
+    stream = SxmStream(client, "channel-xtra", "channel")
+    await stream.initialize()
+    await stream.next_tracks()
+    original = await _find_track(stream, "one")
+    assert original is not None
+    assert original.id == "one"
+    assert await _find_track(stream, "unknown") is None
+    assert client.request.await_count == 2
+    assert stream._source["sequenceToken"] == _token("second")
